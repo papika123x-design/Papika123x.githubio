@@ -2635,11 +2635,30 @@
       }
 
       // ===== Smart Non-Negative Auto-Scale =====
+      function safeMinMax(arr) {
+        let mn = Infinity, mx = -Infinity;
+        for (let i = 0; i < arr.length; i++) {
+          const v = arr[i];
+          if (typeof v === 'number' && isFinite(v)) {
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+          }
+        }
+        return mn <= mx ? [mn, mx] : null;
+      }
       function computeScale(vals, cfg, isY) {
         if (cfg.scale === 'log') {
-          const pos = vals.filter(v => v > 0);
-          const mn = cfg.auto ? (pos.length ? Math.min(...pos) : 1) : Math.max(1e-12, +cfg.min || 1);
-          const mx = cfg.auto ? (pos.length ? Math.max(...pos) : 100) : Math.max(mn * 10, +cfg.max || 100);
+          let mnPos = Infinity, mxPos = -Infinity;
+          for (let i = 0; i < vals.length; i++) {
+            const v = vals[i];
+            if (typeof v === 'number' && isFinite(v) && v > 0) {
+              if (v < mnPos) mnPos = v;
+              if (v > mxPos) mxPos = v;
+            }
+          }
+          const hasPos = mnPos <= mxPos;
+          const mn = cfg.auto ? (hasPos ? mnPos : 1) : Math.max(1e-12, +cfg.min || 1);
+          const mx = cfg.auto ? (hasPos ? mxPos : 100) : Math.max(mn * 10, +cfg.max || 100);
           const dMin = Math.floor(Math.log10(mn));
           const dMax = Math.max(dMin + 1, Math.ceil(Math.log10(mx)));
           const ticks = [], minorTicks = [];
@@ -2651,8 +2670,9 @@
           return { type: 'log', min: Math.pow(10, dMin), max: Math.pow(10, dMax), ticks, minorTicks, step: 1 };
         }
 
-        let rawMin = vals.length ? Math.min(...vals) : 0;
-        let rawMax = vals.length ? Math.max(...vals) : 10;
+        const mm = safeMinMax(vals);
+        let rawMin = mm ? mm[0] : 0;
+        let rawMax = mm ? mm[1] : 10;
         if (rawMin === rawMax) { rawMin -= 1; rawMax += 1; }
         const span = rawMax - rawMin;
         const clamp0 = cfg.clampNonNegative !== false && rawMin >= 0;
@@ -3180,8 +3200,11 @@
             leftVis.forEach(si => {
               const vals = rows.map(r => r.y[si]).filter(isFinite);
               if (vals.length >= 2) {
-                const sp = Math.max(...vals) - Math.min(...vals);
-                if (sp > maxSpan) maxSpan = sp;
+                const mmV = safeMinMax(vals);
+                if (mmV) {
+                  const sp = mmV[1] - mmV[0];
+                  if (sp > maxSpan) maxSpan = sp;
+                }
               }
             });
             step = maxSpan > 0 ? +(maxSpan * 1.12).toPrecision(4) : 1;
@@ -3427,8 +3450,16 @@
                   if (fit.maPts) {
                     td = fit.maPts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${mapX(p.x)} ${mapY(p.y + yShift, effAxis)}`).join(' ');
                   } else {
-                    const xMinDom = s.trend.extrap ? sx.min : Math.min(...pts.map(p => p.x));
-                    const xMaxDom = s.trend.extrap ? sx.max : Math.max(...pts.map(p => p.x));
+                    let xMinDom = sx.min, xMaxDom = sx.max;
+                    if (!s.trend.extrap) {
+                      let pMinX = Infinity, pMaxX = -Infinity;
+                      for (let idxX = 0; idxX < pts.length; idxX++) {
+                        const xv = pts[idxX].x;
+                        if (xv < pMinX) pMinX = xv;
+                        if (xv > pMaxX) pMaxX = xv;
+                      }
+                      if (pMinX <= pMaxX) { xMinDom = pMinX; xMaxDom = pMaxX; }
+                    }
                     const steps = sx.type === 'log' ? 240 : 120;
                     for (let kStep = 0; kStep <= steps; kStep++) {
                       const xv = sx.type === 'log'
@@ -3452,18 +3483,19 @@
                 }
               }
 
-              // Symbols / Markers (above trendline)
+              // Symbols / Markers (above trendline — optimized with group listener & smart decimation)
               const mk = (type === 'scatter' || type === 'scatterLine' || type === 'scatterSmooth' || type === 'lineSymbol' || type === 'combo') ? (s.marker === 'none' ? 'circle' : s.marker) : s.marker;
               if (mk !== 'none' && type !== 'line' && type !== 'spline') {
                 const mc = getSymbolColor(s);
-                pts.forEach(p => {
-                  const gM = svgEl('g', { class: 'svg-hit' }, symbolG);
-                  drawMarker(gM, p.px, p.py, mk, s.ms, mc, state.plotBg, (s.mOpacity ?? 100) / 100);
-                  if (!compact) {
-                    svgEl('circle', { cx: p.px, cy: p.py, r: 10, fill: 'transparent' }, gM);
-                    gM.addEventListener('click', ev => { ev.stopPropagation(); openSeriesDrawer(si); });
-                  }
-                });
+                const mOp = (s.mOpacity ?? 100) / 100;
+                const seriesMkG = svgEl('g', { class: 'svg-hit' }, symbolG);
+                if (!compact) seriesMkG.addEventListener('click', ev => { ev.stopPropagation(); openSeriesDrawer(si); });
+                const maxMk = compact ? 150 : 500;
+                const step = pts.length > maxMk ? Math.ceil(pts.length / maxMk) : 1;
+                for (let idxP = 0; idxP < pts.length; idxP += step) {
+                  const p = pts[idxP];
+                  drawMarker(seriesMkG, +p.px.toFixed(1), +p.py.toFixed(1), mk, s.ms, mc, state.plotBg, mOp);
+                }
               }
 
               // Data Labels (smart inward alignment near edges + crisp halo)
@@ -3761,7 +3793,9 @@
       }
 
       let syncRibbonUIRef = () => {};
-      function renderGraph() {
+      let _rafRenderId = 0;
+      function _renderGraphNow() {
+        _rafRenderId = 0;
         const svg = document.getElementById('chartSvg');
         renderSvgTo(svg, null, false);
         attachOverlayHandlers(svg);
@@ -3770,6 +3804,14 @@
         syncSelBar();
         syncRibbonUIRef();
         pushHistory();
+      }
+      function renderGraph(immediate = false) {
+        if (immediate) {
+          if (_rafRenderId) { cancelAnimationFrame(_rafRenderId); _rafRenderId = 0; }
+          _renderGraphNow();
+          return;
+        }
+        if (!_rafRenderId) _rafRenderId = requestAnimationFrame(_renderGraphNow);
       }
 
       // ===== Interactive HTML Selection Overlay (Non-overlapping & Clamped) =====
@@ -3838,7 +3880,7 @@
       window.addEventListener('scroll', () => { if (state.selectedOverlayId) syncSelectionOverlay(); }, { passive: true });
       if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => syncSelectionOverlay()).observe(document.getElementById('chartStage'));
 
-      // Smooth Pointer Drag (both on box interior and on ⋮⋮ ลากย้าย button)
+      // Smooth Pointer Drag (GPU transform during drag, full SVG commit on pointerup)
       function startDrag(ev) {
         const id = state.selectedOverlayId;
         if (!id || !lastGeo || (id !== 'legend' && !id.startsWith('eq:') && !id.startsWith('eqg:'))) return;
@@ -3847,7 +3889,11 @@
         ev.stopPropagation();
         ev.preventDefault();
         const targetEl = ev.currentTarget;
-        const svgRect = document.getElementById('chartSvg').getBoundingClientRect();
+        const svgElDom = document.getElementById('chartSvg');
+        const svgRect = svgElDom.getBoundingClientRect();
+        const svgNode = svgElDom.querySelector(`[data-select-id="${id}"]`);
+        const selBoxEl = document.getElementById('selBox');
+        const selPillEl = document.getElementById('selPill');
         targetEl.setPointerCapture(ev.pointerId);
         const startX = ev.clientX, startY = ev.clientY;
         const orig = id === 'legend'
@@ -3856,20 +3902,36 @@
             ? (() => { const g = groupById(id.slice(4)); return g ? (g.xy ? { ...g.xy } : (g.lastPos ? { ...g.lastPos } : { x: 0.56, y: 0.7 })) : { x: 0.56, y: 0.7 }; })()
             : (() => { const s = state.series[parseInt(id.split(':')[1], 10)]; return s && s.eqXY ? { ...s.eqXY } : { x: 0.56, y: 0.78 }; })();
 
+        let lastNx = orig.x, lastNy = orig.y, moved = false;
+        const scaleX = lastGeo.W / svgRect.width, scaleY = lastGeo.H / svgRect.height;
+
         const onMove = me => {
-          const dx = (me.clientX - startX) * (lastGeo.W / svgRect.width);
-          const dy = (me.clientY - startY) * (lastGeo.H / svgRect.height);
-          const nx = Math.max(0.01, Math.min(0.82, orig.x + dx / lastGeo.pW));
-          const ny = Math.max(0.01, Math.min(0.90, orig.y + dy / lastGeo.pH));
-          if (id === 'legend') state.legendXY = { x: nx, y: ny };
-          else if (id.startsWith('eqg:')) { const g = groupById(id.slice(4)); if (g) g.xy = { x: nx, y: ny }; }
-          else { const s = state.series[parseInt(id.split(':')[1], 10)]; if (s) s.eqXY = { x: nx, y: ny }; }
-          renderGraph();
+          moved = true;
+          const rawDxPx = me.clientX - startX;
+          const rawDyPx = me.clientY - startY;
+          const nx = Math.max(0.01, Math.min(0.82, orig.x + (rawDxPx * scaleX) / lastGeo.pW));
+          const ny = Math.max(0.01, Math.min(0.90, orig.y + (rawDyPx * scaleY) / lastGeo.pH));
+          lastNx = nx; lastNy = ny;
+          const clampedSvgDx = (nx - orig.x) * lastGeo.pW;
+          const clampedSvgDy = (ny - orig.y) * lastGeo.pH;
+          const clampedScreenDx = clampedSvgDx / scaleX;
+          const clampedScreenDy = clampedSvgDy / scaleY;
+          if (svgNode) svgNode.setAttribute('transform', `translate(${clampedSvgDx.toFixed(1)}, ${clampedSvgDy.toFixed(1)})`);
+          selBoxEl.style.transform = `translate3d(${clampedScreenDx.toFixed(1)}px, ${clampedScreenDy.toFixed(1)}px, 0)`;
+          selPillEl.style.transform = `translate3d(${clampedScreenDx.toFixed(1)}px, ${clampedScreenDy.toFixed(1)}px, 0)`;
         };
         const onUp = () => {
           targetEl.removeEventListener('pointermove', onMove);
           targetEl.removeEventListener('pointerup', onUp);
           targetEl.removeEventListener('pointercancel', onUp);
+          selBoxEl.style.transform = '';
+          selPillEl.style.transform = '';
+          if (moved) {
+            if (id === 'legend') state.legendXY = { x: lastNx, y: lastNy };
+            else if (id.startsWith('eqg:')) { const g = groupById(id.slice(4)); if (g) g.xy = { x: lastNx, y: lastNy }; }
+            else { const s = state.series[parseInt(id.split(':')[1], 10)]; if (s) s.eqXY = { x: lastNx, y: lastNy }; }
+            renderGraph(true);
+          }
         };
         targetEl.addEventListener('pointermove', onMove);
         targetEl.addEventListener('pointerup', onUp);
@@ -4475,6 +4537,53 @@
         if (!rt || !rt.sheets) return null;
         return rt.sheets[rt.activeSheet] || rt.sheets[rt.sheetNames[0]] || null;
       }
+      const SHEET_PAGE_SIZE = 100;
+      let sheetPage = 0;
+      const selectedRawRows = new Set();
+
+      function deleteRawRows(indices) {
+        const sh = getActiveRawSheet();
+        if (!sh || !indices || !indices.length) return;
+        const sorted = [...new Set(indices)].filter(i => i >= 0 && i < sh.rows.length).sort((a, b) => b - a);
+        if (!sorted.length) return;
+        sorted.forEach(i => sh.rows.splice(i, 1));
+        selectedRawRows.clear();
+        sh.colTypes = detectColTypes(sh.rows, sh.headers.length);
+        applyRawTableMapping(false);
+        renderSheet();
+        renderGraph();
+        if (document.getElementById('mdlSel').classList.contains('open')) renderSel();
+        showToast(`ลบแล้ว ${sorted.length} แถว`);
+      }
+
+      function deleteRawCol(ci) {
+        const rt = state.rawTable, sh = getActiveRawSheet();
+        if (!rt || !sh || sh.headers.length <= 1) { showToast('ต้องเหลืออย่างน้อย 1 คอลัมน์'); return; }
+        const name = sh.headers[ci];
+        sh.headers.splice(ci, 1);
+        if (sh.colTypes) sh.colTypes.splice(ci, 1);
+        sh.rows.forEach(r => r.splice(ci, 1));
+        if (rt.xColIdx === ci) {
+          rt.xColIdx = 0;
+          const t0 = (sh.colTypes && sh.colTypes[0]) || 'text';
+          rt.xMode = (t0 === 'date' || t0 === 'text') ? 'cat' : 'num';
+        } else if (rt.xColIdx > ci) {
+          rt.xColIdx--;
+        }
+        rt.yCols = (rt.yCols || [])
+          .filter(y => y.colIdx !== ci)
+          .map(y => ({
+            ...y,
+            colIdx: y.colIdx > ci ? y.colIdx - 1 : y.colIdx,
+            xColIdx: y.xColIdx === ci ? -1 : (y.xColIdx > ci ? y.xColIdx - 1 : y.xColIdx)
+          }));
+        applyRawTableMapping(false);
+        renderSheet();
+        renderGraph();
+        if (document.getElementById('mdlSel').classList.contains('open')) renderSel();
+        showToast(`ลบคอลัมน์ “${name}” แล้ว`);
+      }
+
       function renderSheet() {
         const head = document.getElementById('tableHead'), body = document.getElementById('tableBody');
         const modeBar = document.getElementById('sheetModeBar');
@@ -4484,15 +4593,20 @@
           modeBar.style.display = 'flex';
           const shSel = rt.sheetNames.length > 1
             ? `<select id="rawSheetSel" class="col-role-sel">${rt.sheetNames.map(n => `<option value="${escHtml(n)}" ${n === rt.activeSheet ? 'selected' : ''}>ชีต: ${escHtml(n)}</option>`).join('')}</select>` : '';
+          const delSelBtn = (state.sheetView === 'raw' && selectedRawRows.size > 0)
+            ? `<button type="button" class="btn btn-sm btn-danger" id="btnDelSelRaw">ลบที่เลือก (${selectedRawRows.size} แถว)</button>` : '';
           modeBar.innerHTML = `
             <span style="font-weight:700;color:var(--primary)">ไฟล์: ${escHtml(rt.fileName || 'ไฟล์ข้อมูล')}</span>
             ${shSel}
             <button type="button" class="pill-tab ${state.sheetView === 'raw' ? 'active' : ''}" data-svw="raw">ข้อมูลทั้งหมดในไฟล์ (${sh.headers.length} คอลัมน์)</button>
             <button type="button" class="pill-tab ${state.sheetView !== 'raw' ? 'active' : ''}" data-svw="plotted">ตารางกราฟที่กำลังพล็อต (${state.series.length} เส้น)</button>
+            ${delSelBtn}
             <button type="button" class="btn btn-sm" id="btnSheetMapAxis" style="margin-left:auto">เลือกแกน X / Y</button>`;
-          modeBar.querySelectorAll('[data-svw]').forEach(b => b.addEventListener('click', () => { state.sheetView = b.dataset.svw; renderSheet(); }));
+          modeBar.querySelectorAll('[data-svw]').forEach(b => b.addEventListener('click', () => { state.sheetView = b.dataset.svw; sheetPage = 0; renderSheet(); }));
           const rs = modeBar.querySelector('#rawSheetSel');
           if (rs) rs.addEventListener('change', () => { switchRawSheet(rs.value); });
+          const bDelSel = modeBar.querySelector('#btnDelSelRaw');
+          if (bDelSel) bDelSel.addEventListener('click', () => deleteRawRows([...selectedRawRows]));
           modeBar.querySelector('#btnSheetMapAxis').addEventListener('click', () => document.getElementById('btnSelData').click());
         } else {
           modeBar.style.display = 'none';
@@ -4500,8 +4614,26 @@
         }
 
         if (rt && sh && state.sheetView === 'raw') {
+          const totalPages = Math.max(1, Math.ceil(sh.rows.length / SHEET_PAGE_SIZE));
+          if (sheetPage >= totalPages) sheetPage = totalPages - 1;
+          if (sheetPage < 0) sheetPage = 0;
+          const startIdx = sheetPage * SHEET_PAGE_SIZE;
+          const endIdx = Math.min(sh.rows.length, startIdx + SHEET_PAGE_SIZE);
+
           const trH = document.createElement('tr');
-          trH.innerHTML = `<th class="col-idx">#</th>`;
+          const thIdx = document.createElement('th');
+          thIdx.className = 'col-idx';
+          let allPageChecked = endIdx > startIdx;
+          for (let ri = startIdx; ri < endIdx; ri++) { if (!selectedRawRows.has(ri)) { allPageChecked = false; break; } }
+          thIdx.innerHTML = `<label style="display:flex;align-items:center;justify-content:center;gap:3px;cursor:pointer" title="เลือกทุกแถวในหน้านี้"><input type="checkbox" id="chkRawAll" ${allPageChecked ? 'checked' : ''}><span>#</span></label>`;
+          thIdx.querySelector('#chkRawAll').addEventListener('change', e => {
+            for (let ri = startIdx; ri < endIdx; ri++) {
+              if (e.target.checked) selectedRawRows.add(ri); else selectedRawRows.delete(ri);
+            }
+            renderSheet();
+          });
+          trH.appendChild(thIdx);
+
           sh.headers.forEach((hName, ci) => {
             const th = document.createElement('th');
             const isX = rt.xColIdx === ci;
@@ -4511,18 +4643,32 @@
             const tLbl = cType === 'date' ? 'วันที่' : (cType === 'number' ? 'ตัวเลข' : 'ข้อความ');
             const wrap = document.createElement('div'); wrap.className = 'hdr-wrap';
             const top = document.createElement('div'); top.style.cssText = 'display:flex;align-items:center;gap:4px;font-weight:700;font-size:12px';
-            top.innerHTML = `<span style="color:#64748B;font-size:10px">${colLetter(ci)}</span><span>${escHtml(hName)}</span><span class="type-badge ${cType}">${tLbl}</span>`;
+            top.innerHTML = `<span style="color:#64748B;font-size:10px">${colLetter(ci)}</span><span style="flex:1;overflow:hidden;text-overflow:ellipsis">${escHtml(hName)}</span><span class="type-badge ${cType}">${tLbl}</span>`;
+            const delColBtn = document.createElement('button');
+            delColBtn.className = 'hdr-del'; delColBtn.type = 'button'; delColBtn.textContent = '×'; delColBtn.title = `ลบคอลัมน์ ${hName}`;
+            delColBtn.addEventListener('click', () => deleteRawCol(ci));
+            top.appendChild(delColBtn);
             const sel = document.createElement('select');
             sel.className = `col-role-sel ${role === 'x' ? 'is-x' : (role === 'y1' ? 'is-y1' : (role === 'y2' ? 'is-y2' : ''))}`;
             sel.innerHTML = `<option value="none" ${role === 'none' ? 'selected' : ''}>— ไม่พล็อต</option><option value="x" ${role === 'x' ? 'selected' : ''}>แกน X (แนวนอน)</option><option value="y1" ${role === 'y1' ? 'selected' : ''}>แกน Y1 (ซ้าย)</option><option value="y2" ${role === 'y2' ? 'selected' : ''}>แกน Y2 (ขวา)</option>`;
             sel.addEventListener('change', () => { setRawColRole(ci, sel.value); });
             wrap.append(top, sel); th.appendChild(wrap); trH.appendChild(th);
           });
+          const thActRaw = document.createElement('th'); thActRaw.className = 'col-act'; trH.appendChild(thActRaw);
           head.appendChild(trH);
 
-          sh.rows.forEach((row, ri) => {
+          const frag = document.createDocumentFragment();
+          for (let ri = startIdx; ri < endIdx; ri++) {
+            const row = sh.rows[ri];
             const tr = document.createElement('tr');
-            const tdI = document.createElement('td'); tdI.className = 'col-idx'; tdI.textContent = String(ri + 1); tr.appendChild(tdI);
+            if (selectedRawRows.has(ri)) tr.style.background = '#EFF6FF';
+            const tdI = document.createElement('td'); tdI.className = 'col-idx';
+            tdI.innerHTML = `<label style="display:flex;align-items:center;justify-content:center;gap:3px;cursor:pointer"><input type="checkbox" ${selectedRawRows.has(ri) ? 'checked' : ''}><span>${ri + 1}</span></label>`;
+            tdI.querySelector('input').addEventListener('change', e => {
+              if (e.target.checked) selectedRawRows.add(ri); else selectedRawRows.delete(ri);
+              renderSheet();
+            });
+            tr.appendChild(tdI);
             sh.headers.forEach((_, ci) => {
               const td = document.createElement('td');
               const inp = document.createElement('input');
@@ -4532,9 +4678,21 @@
               inp.addEventListener('change', () => { row[ci] = inp.value; applyRawTableMapping(false); renderGraph(); });
               td.appendChild(inp); tr.appendChild(td);
             });
-            body.appendChild(tr);
-          });
-          document.getElementById('dataSummary').textContent = `ไฟล์ทั้งหมด: ${sh.rows.length} แถว · ${sh.headers.length} คอลัมน์ (พล็อต ${state.series.length} ชุด Y)`;
+            const tdA = document.createElement('td'); tdA.className = 'col-act';
+            const bD = document.createElement('button'); bD.className = 'row-del'; bD.type = 'button'; bD.textContent = '×'; bD.title = `ลบแถวที่ ${ri + 1}`;
+            bD.addEventListener('click', () => deleteRawRows([ri]));
+            tdA.appendChild(bD); tr.appendChild(tdA);
+            frag.appendChild(tr);
+          }
+          body.appendChild(frag);
+
+          const sumEl = document.getElementById('dataSummary');
+          const shownTxt = sh.rows.length ? ` (แสดงแถว ${startIdx + 1}–${endIdx})` : '';
+          sumEl.innerHTML = `ไฟล์ทั้งหมด: ${sh.rows.length} แถว · ${sh.headers.length} คอลัมน์${shownTxt} ` +
+            (totalPages > 1 ? `<button type="button" class="btn btn-sm" id="pgPrev" ${sheetPage === 0 ? 'disabled' : ''}>◀ ก่อนหน้า</button> <span>หน้า ${sheetPage + 1}/${totalPages}</span> <button type="button" class="btn btn-sm" id="pgNext" ${sheetPage >= totalPages - 1 ? 'disabled' : ''}>ถัดไป ▶</button>` : '');
+          const pPrev = sumEl.querySelector('#pgPrev'), pNext = sumEl.querySelector('#pgNext');
+          if (pPrev) pPrev.addEventListener('click', () => { sheetPage = Math.max(0, sheetPage - 1); renderSheet(); });
+          if (pNext) pNext.addEventListener('click', () => { sheetPage = Math.min(totalPages - 1, sheetPage + 1); renderSheet(); });
           return;
         }
 
@@ -4554,12 +4712,22 @@
           sub.append(axSel, delB); wrap.append(nIn, sub); th.appendChild(wrap); trH.appendChild(th);
           if (state.showErrCol) { const thE = document.createElement('th'); thE.textContent = '±Err'; trH.appendChild(thE); }
         });
-        trH.innerHTML += `<th class="col-act"></th>`;
+        const thAct = document.createElement('th');
+        thAct.className = 'col-act';
+        trH.appendChild(thAct);
         head.appendChild(trH);
         const xms = trH.querySelector('#xModeSel');
         if (xms) xms.addEventListener('change', () => { state.catMode = xms.value === 'cat'; state.xIsDateOrText = state.catMode; renderSheet(); renderGraph(); });
 
-        state.rows.forEach((r, ri) => {
+        const totalPages = Math.max(1, Math.ceil(state.rows.length / SHEET_PAGE_SIZE));
+        if (sheetPage >= totalPages) sheetPage = totalPages - 1;
+        if (sheetPage < 0) sheetPage = 0;
+        const startIdx = sheetPage * SHEET_PAGE_SIZE;
+        const endIdx = Math.min(state.rows.length, startIdx + SHEET_PAGE_SIZE);
+        const frag = document.createDocumentFragment();
+
+        for (let ri = startIdx; ri < endIdx; ri++) {
+          const r = state.rows[ri];
           const tr = document.createElement('tr');
           const tdI = document.createElement('td'); tdI.className = 'col-idx'; tdI.textContent = String(ri + 1); tr.appendChild(tdI);
           const tdX = document.createElement('td'), inX = document.createElement('input');
@@ -4586,9 +4754,16 @@
           const tdA = document.createElement('td'); tdA.className = 'col-act';
           const bD = document.createElement('button'); bD.className = 'row-del'; bD.type = 'button'; bD.textContent = '×';
           bD.addEventListener('click', () => { state.rows.splice(ri, 1); renderSheet(); renderGraph(); });
-          tdA.appendChild(bD); tr.appendChild(tdA); body.appendChild(tr);
-        });
-        document.getElementById('dataSummary').textContent = `${state.rows.length} แถว · ${state.series.length} ชุดข้อมูล Y`;
+          tdA.appendChild(bD); tr.appendChild(tdA); frag.appendChild(tr);
+        }
+        body.appendChild(frag);
+        const sumEl = document.getElementById('dataSummary');
+        const shownTxt = state.rows.length > SHEET_PAGE_SIZE ? ` (แสดงแถว ${startIdx + 1}–${endIdx})` : '';
+        sumEl.innerHTML = `${state.rows.length} แถว · ${state.series.length} ชุดข้อมูล Y${shownTxt} ` +
+          (totalPages > 1 ? `<button type="button" class="btn btn-sm" id="pgPrev" ${sheetPage === 0 ? 'disabled' : ''}>◀ ก่อนหน้า</button> <span>หน้า ${sheetPage + 1}/${totalPages}</span> <button type="button" class="btn btn-sm" id="pgNext" ${sheetPage >= totalPages - 1 ? 'disabled' : ''}>ถัดไป ▶</button>` : '');
+        const pPrev = sumEl.querySelector('#pgPrev'), pNext = sumEl.querySelector('#pgNext');
+        if (pPrev) pPrev.addEventListener('click', () => { sheetPage = Math.max(0, sheetPage - 1); renderSheet(); });
+        if (pNext) pNext.addEventListener('click', () => { sheetPage = Math.min(totalPages - 1, sheetPage + 1); renderSheet(); });
       }
 
       // ===== Elements Drawer Sync =====
@@ -4963,10 +5138,14 @@
         }
         return sc.min + u * (sc.max - sc.min);
       };
-      const updateReaderAt = ev => {
+      let _readerRaf = 0, _readerEv = null, _cachedSvgRect = null;
+      const chartSvgEl = document.getElementById('chartSvg');
+      const flushReader = () => {
+        _readerRaf = 0;
+        const ev = _readerEv;
         const badge = document.getElementById('readerBadge');
-        if (!state.reader || !lastGeo) { badge.classList.remove('show'); return; }
-        const r = ev.currentTarget.getBoundingClientRect();
+        if (!ev || !state.reader || !lastGeo) { badge.classList.remove('show'); return; }
+        const r = _cachedSvgRect || chartSvgEl.getBoundingClientRect();
         const sxPx = (ev.clientX - r.left) * (lastGeo.W / r.width), syPx = (ev.clientY - r.top) * (lastGeo.H / r.height);
         if (sxPx < lastGeo.mL || sxPx > lastGeo.mL + lastGeo.pW || syPx < lastGeo.mT || syPx > lastGeo.mT + lastGeo.pH) { badge.classList.remove('show'); return; }
         const tx = (sxPx - lastGeo.mL) / lastGeo.pW, ty = 1 - (syPx - lastGeo.mT) / lastGeo.pH;
@@ -4983,27 +5162,55 @@
         badge.textContent = txt;
         badge.classList.add('show');
       };
-      const chartSvgEl = document.getElementById('chartSvg');
-      chartSvgEl.addEventListener('pointermove', updateReaderAt);
-      chartSvgEl.addEventListener('pointerdown', ev => { if (state.reader) updateReaderAt(ev); });
-      chartSvgEl.addEventListener('pointerleave', () => { document.getElementById('readerBadge').classList.remove('show'); });
+      const updateReaderAt = ev => {
+        if (!state.reader) return;
+        _readerEv = ev;
+        if (!_readerRaf) _readerRaf = requestAnimationFrame(flushReader);
+      };
+      chartSvgEl.addEventListener('pointerenter', () => { _cachedSvgRect = chartSvgEl.getBoundingClientRect(); });
+      window.addEventListener('resize', () => { _cachedSvgRect = null; });
+      chartSvgEl.addEventListener('pointermove', updateReaderAt, { passive: true });
+      chartSvgEl.addEventListener('pointerdown', ev => { _cachedSvgRect = chartSvgEl.getBoundingClientRect(); if (state.reader) updateReaderAt(ev); });
+      chartSvgEl.addEventListener('pointerleave', () => { _readerEv = null; _cachedSvgRect = null; document.getElementById('readerBadge').classList.remove('show'); });
 
       // Toolbar Buttons
       document.getElementById('btnAddCol').addEventListener('click', () => {
+        const rt = state.rawTable, sh = getActiveRawSheet();
+        if (rt && sh && state.sheetView === 'raw') {
+          const newIdx = sh.headers.length;
+          const colName = `Col ${colLetter(newIdx)}`;
+          sh.headers.push(colName);
+          if (sh.colTypes) sh.colTypes.push('number');
+          sh.rows.forEach(r => r.push('0'));
+          rt.yCols.push({ colIdx: newIdx, axis: 'left', name: colName, xColIdx: -1, visible: true });
+          applyRawTableMapping(false);
+          renderSheet(); renderGraph();
+          return;
+        }
         const pal = PALETTES[state.paletteIdx].colors;
         state.series.push(mkSeries(`s${Date.now()}`, `Y${state.series.length + 1}`, pal[state.series.length % pal.length]));
         state.rows.forEach(r => { r.y.push(0); if (r.e) r.e.push(0); }); renderSheet(); renderGraph();
       });
       document.getElementById('btnAddRow').addEventListener('click', () => {
+        const rt = state.rawTable, sh = getActiveRawSheet();
+        if (rt && sh && state.sheetView === 'raw') {
+          sh.rows.push(sh.headers.map((_, ci) => (sh.colTypes && sh.colTypes[ci] === 'number') ? '0' : ''));
+          sheetPage = Math.max(0, Math.ceil(sh.rows.length / SHEET_PAGE_SIZE) - 1);
+          applyRawTableMapping(false);
+          renderSheet(); renderGraph();
+          return;
+        }
         const lx = state.rows.length ? state.rows[state.rows.length - 1].x : 0;
-        state.rows.push({ x: lx + 1, label: `Item ${state.rows.length + 1}`, y: state.series.map(() => 0), e: state.series.map(() => 0), visible: true }); renderSheet(); renderGraph();
+        state.rows.push({ x: lx + 1, label: `Item ${state.rows.length + 1}`, y: state.series.map(() => 0), e: state.series.map(() => 0), visible: true });
+        sheetPage = Math.max(0, Math.ceil(state.rows.length / SHEET_PAGE_SIZE) - 1);
+        renderSheet(); renderGraph();
       });
       document.getElementById('btnToggleErrCol').addEventListener('click', () => { state.showErrCol = !state.showErrCol; renderSheet(); });
       // ===== Strict Number / Date Detection & Offline Excel (.xlsx) + CSV/TSV Importer =====
       function parseStrictNum(v) {
         if (typeof v === 'number') return isFinite(v) ? v : NaN;
         if (v == null) return NaN;
-        let s = String(v).trim();
+        let s = String(v).replace(/[\u00A0\u200B\uFEFF]/g, ' ').replace(/[\u2212\u2013\u2014]/g, '-').trim();
         if (!s) return NaN;
         // Never treat date-like strings (2026-07-06, 06/07/2026, etc.) as numbers
         if (/^\d{4}[-\/.]\d{1,2}[-\/.]\d{1,2}/.test(s) || /^\d{1,2}[-\/.]\d{1,2}[-\/.]\d{2,4}/.test(s)) return NaN;
@@ -5047,29 +5254,33 @@
         if (!txt) return null;
         const firstLine = txt.split('\n').find(l => l.trim().length > 0) || '';
         const sep = firstLine.includes('\t') ? '\t' : (firstLine.includes(',') ? ',' : (firstLine.includes(';') ? ';' : ' '));
-        const parseLine = line => {
-          if (sep === ' ') return line.trim().split(/\s+/);
-          const out = [];
-          let cur = '', inQ = false;
-          for (let i = 0; i < line.length; i++) {
-            const ch = line[i];
+        let grid = [];
+        if (sep === ' ') {
+          grid = txt.split('\n').filter(l => l.trim().length > 0).map(l => l.trim().split(/\s+/));
+        } else {
+          let row = [], cur = '', inQ = false;
+          for (let i = 0; i < txt.length; i++) {
+            const ch = txt[i];
             if (inQ) {
-              if (ch === '"' && line[i + 1] === '"') { cur += '"'; i++; }
+              if (ch === '"' && txt[i + 1] === '"') { cur += '"'; i++; }
               else if (ch === '"') inQ = false;
               else cur += ch;
             } else {
               if (ch === '"' && cur === '') inQ = true;
-              else if (ch === sep) { out.push(cur.trim()); cur = ''; }
-              else cur += ch;
+              else if (ch === sep) { row.push(cur.trim()); cur = ''; }
+              else if (ch === '\n') {
+                row.push(cur.trim()); cur = '';
+                if (row.some(c => c !== '')) grid.push(row);
+                row = [];
+              } else cur += ch;
             }
           }
-          out.push(cur.trim());
-          return out;
-        };
-        const rawLines = txt.split('\n').filter(l => l.trim().length > 0);
-        const grid = rawLines.map(parseLine).filter(r => r.some(c => c !== ''));
+          row.push(cur.trim());
+          if (row.some(c => c !== '')) grid.push(row);
+        }
         if (!grid.length) return null;
-        const nCols = Math.max(...grid.map(r => r.length));
+        let nCols = 0;
+        for (let i = 0; i < grid.length; i++) if (grid[i].length > nCols) nCols = grid[i].length;
         const norm = grid.map(r => Array.from({ length: nCols }, (_, i) => (r[i] ?? '').trim()));
         const r0 = norm[0], r1 = norm[1];
         const r0AllText = r0.every(c => !isFinite(parseStrictNum(c)) && !isDateLike(c));
@@ -5162,11 +5373,23 @@
         const shared = [];
         const ssDoc = xmlOf('xl/sharedStrings.xml');
         if (ssDoc) {
-          ssDoc.querySelectorAll('si').forEach(si => {
-            const ts = si.querySelectorAll('t');
-            let s = ''; ts.forEach(t => { s += t.textContent || ''; });
+          const sis = ssDoc.getElementsByTagName('si');
+          for (let i = 0; i < sis.length; i++) {
+            const si = sis[i];
+            let s = '';
+            const kids = si.children || si.childNodes;
+            for (let j = 0; j < kids.length; j++) {
+              const ch = kids[j];
+              const ln = ch.localName || ch.nodeName;
+              if (ln === 'rPh') continue;
+              if (ln === 't') s += ch.textContent || '';
+              else if (ln === 'r') {
+                const ts = ch.getElementsByTagName('t');
+                for (let k = 0; k < ts.length; k++) s += ts[k].textContent || '';
+              }
+            }
             shared.push(s);
-          });
+          }
         }
         // Styles -> detect date style indices
         const dateStyleSet = new Set();
@@ -5215,26 +5438,34 @@
           if (!sDoc) continue;
           const grid = [];
           let maxCol = 0;
-          sDoc.querySelectorAll('sheetData > row').forEach(rowEl => {
+          const sdEl = sDoc.getElementsByTagName('sheetData')[0];
+          const rowEls = sdEl ? (sdEl.children || sdEl.childNodes) : [];
+          for (let ri = 0; ri < rowEls.length; ri++) {
+            const rowEl = rowEls[ri];
+            if ((rowEl.localName || rowEl.nodeName) !== 'row') continue;
             const rowArr = [];
             let seqCol = 0;
-            rowEl.querySelectorAll(':scope > c').forEach(cEl => {
+            const cEls = rowEl.children || rowEl.childNodes;
+            for (let ciLoop = 0; ciLoop < cEls.length; ciLoop++) {
+              const cEl = cEls[ciLoop];
+              if ((cEl.localName || cEl.nodeName) !== 'c') continue;
               const ref = cEl.getAttribute('r');
               const ci = ref ? colRefToIdx(ref) : seqCol;
               seqCol = ci + 1;
-              if (ci < 0) return;
+              if (ci < 0) continue;
               const t = cEl.getAttribute('t') || '';
               const stIdx = parseInt(cEl.getAttribute('s') || '-1', 10);
+              const vNode = cEl.getElementsByTagName('v')[0];
               let val = '';
               if (t === 's') {
-                const vEl = cEl.querySelector('v');
-                val = vEl ? (shared[parseInt(vEl.textContent, 10)] ?? '') : '';
+                val = vNode ? (shared[parseInt(vNode.textContent, 10)] ?? '') : '';
               } else if (t === 'inlineStr') {
-                cEl.querySelectorAll('t').forEach(tn => { val += tn.textContent || ''; });
+                const tNodes = cEl.getElementsByTagName('t');
+                for (let tk = 0; tk < tNodes.length; tk++) val += tNodes[tk].textContent || '';
               } else if (t === 'str' || t === 'b' || t === 'e') {
-                val = cEl.querySelector('v')?.textContent ?? '';
+                val = vNode ? (vNode.textContent ?? '') : '';
               } else {
-                const rawV = cEl.querySelector('v')?.textContent ?? '';
+                const rawV = vNode ? (vNode.textContent ?? '') : '';
                 if (rawV !== '' && dateStyleSet.has(stIdx) && isFinite(Number(rawV))) {
                   val = excelSerialToStr(Number(rawV), date1904);
                 } else {
@@ -5243,9 +5474,9 @@
               }
               rowArr[ci] = String(val).trim();
               if (ci + 1 > maxCol) maxCol = ci + 1;
-            });
+            }
             if (rowArr.some(v => v !== undefined && v !== '')) grid.push(rowArr);
-          });
+          }
           if (!grid.length || !maxCol) continue;
           const norm = grid.map(r => Array.from({ length: maxCol }, (_, i) => r[i] ?? ''));
           const r0 = norm[0], r1 = norm[1];
@@ -5355,6 +5586,7 @@
 
       function switchRawSheet(sheetName) {
         if (!state.rawTable || !state.rawTable.sheets[sheetName]) return;
+        sheetPage = 0; selectedRawRows.clear();
         initRawMappingForSheet(state.rawTable, sheetName);
         applyRawTableMapping(true);
         renderSheet(); renderGraph();
@@ -5383,6 +5615,7 @@
       }
 
       function loadImportedWorkbook(fileName, sheetNames, sheets) {
+        sheetPage = 0; selectedRawRows.clear();
         const rt = { fileName, sheetNames, activeSheet: sheetNames[0], sheets, xColIdx: 0, xMode: 'num', yCols: [] };
         initRawMappingForSheet(rt, sheetNames[0]);
         state.rawTable = rt;
@@ -5420,7 +5653,14 @@
             const wb = await parseXlsxFile(buf);
             loadImportedWorkbook(f.name, wb.sheetNames, wb.sheets);
           } else {
-            const txt = await f.text();
+            const buf = await f.arrayBuffer();
+            let txt = '';
+            try {
+              txt = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+            } catch (_) {
+              try { txt = new TextDecoder('windows-874').decode(buf); }
+              catch (__) { txt = new TextDecoder('utf-8').decode(buf); }
+            }
             const parsed = parseDelimitedMatrix(txt);
             if (!parsed) { showToast('ไม่พบข้อมูลในไฟล์นี้'); return; }
             loadImportedWorkbook(f.name, ['Sheet1'], { Sheet1: parsed });
@@ -5548,7 +5788,7 @@
         state.gridMaj = p.gridMaj; state.gridMin = p.gridMin;
         state.series = JSON.parse(JSON.stringify(p.series));
         state.rows = JSON.parse(JSON.stringify(p.rows));
-        state.rawTable = null; state.sheetView = 'plotted'; state.xColName = p.axes?.x?.title || 'X'; state.xIsDateOrText = !!p.catMode;
+        sheetPage = 0; selectedRawRows.clear(); state.rawTable = null; state.sheetView = 'plotted'; state.xColName = p.axes?.x?.title || 'X'; state.xIsDateOrText = !!p.catMode;
         state.yOffsetMode = 'none'; state.yOffsetVal = 0; state.hideYTickLabels = false;
         state.dropLines = []; state.legendXY = null; state.selectedOverlayId = null; state.eqGroups = []; state.selectMode = false; state.multiSel = []; state.eqEditGroup = null; state.filterXMin = ''; state.filterXMax = ''; state.legPos = 'in-tl';
         applyStyle(p.styleId || 'originClassic');
@@ -5558,7 +5798,7 @@
       document.getElementById('presetSelect').addEventListener('change', e => loadPreset(e.target.value));
 
       // ===== Undo / Redo + Auto-save + Project files =====
-      const HIST_SKIP = ['view', 'selectedOverlayId', 'selectMode', 'multiSel', 'eqEditGroup', 'axTab', 'selSeries', 'selEqSeries', 'pendingChartType'];
+      const HIST_SKIP = ['view', 'selectedOverlayId', 'selectMode', 'multiSel', 'eqEditGroup', 'axTab', 'selSeries', 'selEqSeries', 'pendingChartType', 'rawTable'];
       const AUTOSAVE_KEY = 'originweb.autosave.v1';
       function snapState() { const o = {}; Object.keys(state).forEach(k => { if (!HIST_SKIP.includes(k)) o[k] = state[k]; }); return JSON.stringify(o); }
       function syncHistBtns() {
@@ -5571,12 +5811,14 @@
         const sn = snapState();
         if (hist.stack[hist.idx] === sn) return;
         hist.stack = hist.stack.slice(0, hist.idx + 1); hist.stack.push(sn);
-        if (hist.stack.length > 80) hist.stack.shift();
+        if (hist.stack.length > 30) hist.stack.shift();
         hist.idx = hist.stack.length - 1;
-        try { localStorage.setItem(AUTOSAVE_KEY, sn); } catch (_) {}
+        if (sn.length < 1200000) {
+          try { localStorage.setItem(AUTOSAVE_KEY, sn); } catch (_) {}
+        }
         syncHistBtns();
       }
-      function pushHistoryImpl() { clearTimeout(hist.timer); hist.timer = setTimeout(commitHistory, 350); }
+      function pushHistoryImpl() { clearTimeout(hist.timer); hist.timer = setTimeout(commitHistory, 800); }
       pushHistoryRef = pushHistoryImpl;
       function applySnap(str) {
         hist.restoring = true;
